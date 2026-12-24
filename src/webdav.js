@@ -5,6 +5,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { selectRange } = require('./http-range');
 const { norm, parentOf, baseOf, tagParte: tagMsg } = require('./index-store');
 
 const PART_SIZE = 1900 * 1024 * 1024; // abaixo do limite de 2 GB por arquivo do Telegram
@@ -16,7 +17,7 @@ const hrefOf = (p, isDir) => {
   return isDir && !enc.endsWith('/') ? enc + '/' : enc;
 };
 
-const MIME = { '.txt': 'text/plain', '.html': 'text/html', '.json': 'application/json', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp', '.mp4': 'video/mp4', '.mkv': 'video/x-matroska', '.mp3': 'audio/mpeg', '.pdf': 'application/pdf', '.zip': 'application/zip' };
+const MIME = { '.txt': 'text/plain', '.html': 'text/html', '.json': 'application/json', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp', '.mp4': 'video/mp4', '.mkv': 'video/x-matroska', '.webm': 'video/webm', '.mov': 'video/quicktime', '.m4v': 'video/mp4', '.avi': 'video/x-msvideo', '.ts': 'video/mp2t', '.m2ts': 'video/mp2t', '.mpeg': 'video/mpeg', '.mpg': 'video/mpeg', '.ogv': 'video/ogg', '.vtt': 'text/vtt', '.mp3': 'audio/mpeg', '.pdf': 'application/pdf', '.zip': 'application/zip' };
 
 const tagParte = (x) => (x.chat ? `${x.chat.type[0]}${x.chat.id || ''}.${x.msgId}` : x.msgId);
 
@@ -164,20 +165,18 @@ class DriveServer {
       return res.end(req.method === 'HEAD' ? '' : `<!doctype html><meta charset="utf-8"><h3>${esc(node.path)}</h3><ul>${items}</ul>`);
     }
     const size = node.size || 0;
-    let start = 0, end = size - 1, status = 200;
-    const range = req.headers.range;
-    if (range && size > 0) {
-      const m = /bytes=(\d*)-(\d*)/.exec(range);
-      if (m) {
-        if (m[1] === '') { start = Math.max(size - Number(m[2]), 0); }
-        else { start = Number(m[1]); if (m[2] !== '') end = Math.min(Number(m[2]), size - 1); }
-        if (start >= size || start > end) { res.writeHead(416, { 'Content-Range': `bytes */${size}` }); return res.end(); }
-        status = 206;
-      }
-    }
     if ((node.parts || []).some((x) => x.cx) && this.ganchos.podeAbrirCifrado && !this.ganchos.podeAbrirCifrado()) {
       this.log('Arquivo cifrado sem a senha neste PC:', node.path, '(digite a senha em Opções > Criptografia)');
       res.writeHead(403); return res.end('Arquivo cifrado: falta a senha de criptografia neste PC');
+    }
+    const etag = '"' + (node.parts || []).map(tagParte).join('-') + '-' + size + '"';
+    const { status, start, end } = selectRange({
+      range: req.headers.range, ifRange: req.headers['if-range'],
+      size, etag, method: req.method,
+    });
+    if (status === 416) {
+      res.writeHead(416, { 'Content-Range': `bytes */${size}`, 'Accept-Ranges': 'bytes', ETag: etag });
+      return res.end();
     }
     const ext = path.extname(node.path).toLowerCase();
     const headers = {
@@ -185,7 +184,7 @@ class DriveServer {
       'Content-Length': size === 0 ? 0 : end - start + 1,
       'Accept-Ranges': 'bytes',
       'Last-Modified': new Date(node.mtime).toUTCString(),
-      ETag: `"${(node.parts || []).map(tagParte).join('-')}-${size}"`,
+      ETag: etag,
     };
     if (status === 206) headers['Content-Range'] = `bytes ${start}-${end}/${size}`;
     res.writeHead(status, headers);
@@ -196,6 +195,7 @@ class DriveServer {
     res.on('close', () => { aborted = true; });
     try {
       let partStart = 0;
+      const expected = end - start + 1;
       for (const part of node.parts) {
         const partEnd = partStart + part.size - 1;
         if (partEnd >= start && partStart <= end) {
@@ -203,6 +203,7 @@ class DriveServer {
           const e = Math.min(end, partEnd) - partStart;
           for await (const buf of this.storage.readRange(part, s, e)) {
             if (aborted) break;
+            if (t.done + buf.length > expected) throw new Error('Leitura excede intervalo solicitado');
             t.done += buf.length;
             if (Date.now() - (t.aviso || 0) > 1000) { t.aviso = Date.now(); this.onActivity(); }
             if (!res.write(buf)) await new Promise((r) => { const ok = () => { res.off('drain', ok); res.off('close', ok); r(); }; res.on('drain', ok); res.on('close', ok); });
@@ -211,6 +212,7 @@ class DriveServer {
         if (aborted) break;
         partStart += part.size;
       }
+      if (!aborted && t.done !== expected) throw new Error('Leitura incompleta');
       res.end();
     } catch (e) {
       this.log('Falha ao ler', node.path, e.message);
@@ -359,3 +361,4 @@ class DriveServer {
 }
 
 module.exports = { DriveServer, PART_SIZE };
+
