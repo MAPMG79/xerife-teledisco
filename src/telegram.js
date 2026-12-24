@@ -11,6 +11,8 @@ const { computeCheck } = require('telegram/Password');
 const { Previas } = require('./previas');
 const { aplicarCTR, novoCifrador } = require('./cifra');
 const crypto = require('crypto');
+const { waitForServer } = require('./server-wait');
+const { InFlight } = require('./in-flight');
 
 const CHANNEL_TITLE = 'Xerife TeleDisco';
 const CHANNEL_MARK = '#teledisco-v1';
@@ -55,6 +57,7 @@ class TelegramStorage {
     });
     this.client.setLogLevel('error');
     this.peer = null; // InputPeerChannel
+    this._inFlightChunks = new InFlight();
     this._msgCache = new Map(); // msgId -> {msg, at}
     this._login = null;
     this.previas = cacheDir ? new Previas(cacheDir) : null;
@@ -243,7 +246,7 @@ class TelegramStorage {
             if (onProgress) onProgress(enviado);
             return;
           } catch (e) {
-            if (e.seconds) { await new Promise((r) => setTimeout(r, Math.min(e.seconds, 60) * 1000)); continue; }
+            if (e.seconds) { if (t >= 8) throw e; await waitForServer(e.seconds, { cancelled: () => cancelado }); continue; }
             if (t < 8) { await new Promise((r) => setTimeout(r, 1000 * (t + 1))); continue; }
             throw e;
           }
@@ -450,7 +453,7 @@ class TelegramStorage {
         if (e.code === 'ENOENT') throw e;
         if (m.startsWith('FILE_REFERENCE')) { state.refRefresh = true; continue; }
         if (e.newDc || m.startsWith('FILE_MIGRATE')) { state.dcId = e.newDc; continue; }
-        if (e.seconds) { await new Promise((r) => setTimeout(r, Math.min(e.seconds, 30) * 1000)); continue; }
+        if (e.seconds) { if (attempt >= 4) throw e; await waitForServer(e.seconds); continue; }
         if (attempt < 4) { await new Promise((r) => setTimeout(r, 500 * (attempt + 1))); continue; }
         throw e;
       }
@@ -491,7 +494,7 @@ class TelegramStorage {
   async _trecho(part, offset, state) {
     const anotar = (b) => { try { this._anotarRegiao(part, this._abrir(part, 0, b)); } catch {} };
     if (this.previas) { const b = await this.previas.ler(this._chavePrev(part), offset); if (b) { if (offset === 0) anotar(b); return b; } }
-    const buf = await this._getChunk(part, offset, state);
+    const buf = await this._inFlightChunks.get(this._chavePrev(part) + '@' + offset, () => this._getChunk(part, offset, state));
     if (offset === 0 && this.previas) anotar(buf);
     if (this._cacheavel(part, offset)) this.previas.gravar(this._chavePrev(part), offset, buf).catch(() => {});
     return buf;
@@ -575,7 +578,16 @@ class TelegramStorage {
     // O Windows lê só o começo de dezenas de arquivos para montar ícones/miniaturas: 1 pedaço por vez
     // até ficar claro que é uma leitura contínua (cópia/vídeo), aí baixa 4 em paralelo.
     let paralelo = 1, lidos = 0;
-    const launch = () => { while (pending.length < paralelo && next < offsets.length) { const o = offsets[next++]; pending.push({ o, p: this._trecho(part, o, state) }); } };
+    const launch = () => {
+      while (pending.length < paralelo && next < offsets.length) {
+        const o = offsets[next++];
+        const p = this._trecho(part, o, state);
+        // A seek/disconnect can close this generator before speculative reads
+        // are awaited; observe failures immediately while preserving rejection.
+        p.catch(() => {});
+        pending.push({ o, p });
+      }
+    };
     launch();
     while (pending.length) {
       const { o, p } = pending.shift();
@@ -693,3 +705,4 @@ function infoMidia(msg) {
 }
 
 module.exports = { regiaoIconesPE, infoMidia, TelegramStorage, CHANNEL_TITLE, INDEX_FILE_NAME };
+
